@@ -2,6 +2,7 @@
 # Без сторонних библиотек — так функция быстрее запускается.
 import json
 import os
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler
 
@@ -13,18 +14,36 @@ EXIT_WORDS = {"хватит", "стоп", "выход", "закончить", "�
 
 
 def ask_openai(history, text):
-    messages = [{"role": "system", "content": SYSTEM}] + history + [
-        {"role": "user", "content": text}]
-    body = json.dumps({"model": MODEL, "messages": messages,
-                       "max_tokens": 250, "temperature": 0.7}).encode()
+    # Responses API — новые модели (GPT-6 и т.д.) работают через него
+    payload = {
+        "model": MODEL,
+        "instructions": SYSTEM,
+        "input": history + [{"role": "user", "content": text}],
+        "max_output_tokens": 400,
+    }
+    if MODEL.startswith(("gpt-5", "gpt-6", "o")):
+        payload["reasoning"] = {"effort": "none"}  # без «размышлений» — быстрее
     req = urllib.request.Request(
-        "https://api.openai.com/v1/chat/completions", data=body,
+        "https://api.openai.com/v1/responses", data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {OPENAI_KEY}"})
-    # Алиса ждёт ответ не больше 4,5 с — оставляем запас
-    with urllib.request.urlopen(req, timeout=3.6) as r:
-        data = json.loads(r.read())
-    return data["choices"][0]["message"]["content"].strip()
+    try:
+        # Алиса ждёт ответ не больше 4,5 с — оставляем запас
+        with urllib.request.urlopen(req, timeout=3.6) as r:
+            data = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        print("OpenAI error:", e.code, e.read()[:500])  # видно в Vercel → Logs
+        raise
+    parts = []
+    for item in data.get("output", []):
+        if item.get("type") == "message":
+            for c in item.get("content", []):
+                if c.get("type") == "output_text":
+                    parts.append(c.get("text", ""))
+    answer = "".join(parts).strip()
+    if not answer:
+        raise ValueError("empty answer")
+    return answer
 
 
 def trim_history(history):
@@ -52,7 +71,8 @@ def build_answer(event):
             history = history + [
                 {"role": "user", "content": text[:200]},
                 {"role": "assistant", "content": answer[:200]}]
-        except Exception:
+        except Exception as e:
+            print("ask_openai failed:", repr(e))
             answer = "Не успела получить ответ. Повторите, пожалуйста, или спросите короче."
 
     return {
